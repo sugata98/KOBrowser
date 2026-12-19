@@ -1,4 +1,21 @@
-# KOBrowser
+# KOBrowser for Kobo Articles
+
+**Source preview** · [Reading controls and tests](docs/READER.md) · [Claude prompt for a separate Kobo edition](docs/Claude-Kobo-prompt.md)
+
+This fork of [avoloshko/KOBrowser](https://github.com/avoloshko/KOBrowser)
+targets the Kobo Libra Colour. The preview needs a matching Chromium build.
+The original browser displayed colour and animated both an original and an
+adapted HTML article on a Libra Colour. The changes below await hardware testing.
+
+- Hide the toolbar, use either landscape orientation and turn pages with the hardware keys.
+- Let KOReader handle sleep and reopen the article after wake.
+- Group scrolling into one E Ink cleanup, optionally cycling black and white.
+- Open local HTML offline with reading progress, or set a trusted HTTPS library address.
+
+**Use trusted articles only.** The upstream shell runs without a Chromium sandbox.
+Avoid signing into personal accounts. Remote debugging is off in this fork.
+
+## Upstream browser
 
 **A real web browser for Kindle and Kobo e-readers.** It opens the modern
 sites that the built-in browsers can't, because it is built on current
@@ -32,8 +49,7 @@ NickelMenu.
   * KOReader plugin (Kindle and Kobo): Tools → KOBrowser;
   * Kindle launcher shortcut (KPP Mods "Apps" tab, library), and KUAL;
   * Kobo NickelMenu.
-* **Comes back where you left off**: KOReader, Nickel and the Kindle UI are
-  paused while the browser runs, not restarted.
+* **Returns to your reader.** The Kobo plugin keeps KOReader active to handle buttons and sleep. Other launchers retain their original handoff.
 
 ## Supported devices
 
@@ -56,8 +72,9 @@ tune and troubleshooting.
 
 ## Install
 
-Download the zip for your device from the
-[Releases](../../releases) page:
+Build the [preview from source](docs/BUILDING.md) or use the matching package once available.
+The upstream 0.1.0 ZIP lacks these changes. Keep the launcher and browser binary together.
+The package names are
 
 * **Kobo**: `kobrowser-kobo-<version>.zip`
 * **Kindle**: `kobrowser-kindle-<version>.zip`

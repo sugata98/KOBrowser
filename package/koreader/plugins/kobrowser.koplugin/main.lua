@@ -96,13 +96,14 @@ local function prepare(dir, path)
     local target = dir .. "/profile/current-reading.html"
     local f = io.open(target .. ".tmp", "wb")
     if not f then return original end
-    local base = ""
+    local base = '<meta charset="utf-8">'
     if not html:lower():find("<base[%s>]") then
-        base = '<base href="' .. original .. '">'
+        base = base .. '<base href="' .. original .. '">'
     end
     local ok = f:write(html:sub(1,after), base, '<script data-article="', original,
         '">', js, '</script>', html:sub(after+1))
-    if not f:close() or not ok or not os.rename(target .. ".tmp",target) then
+    local closed = f:close()
+    if not closed or not ok or not os.rename(target .. ".tmp",target) then
         os.remove(target .. ".tmp")
         return original
     end
@@ -125,7 +126,7 @@ function Browser:library()
                 table.insert(items, {
                     text = prefix .. filename,
                     callback = function()
-                        self:launch(prepare(dir, path))
+                        self:launch(prefix == "" and prepare(dir, path) or fileURL(path))
                     end,
                 })
             end
@@ -231,7 +232,6 @@ local function flag(v) return v and 1 or 0 end
 
 local InputContainer = require("ui/widget/container/inputcontainer")
 local Geom = require("ui/geometry")
-local Event = require("ui/event")
 local time = require("ui/time")
 local active
 local Cover = InputContainer:extend{ name="kobrowser_reader", covers_fullscreen=true }
@@ -302,7 +302,13 @@ function Browser:readOnKobo(dir,url,rotation)
     -- Keep KOReader live for page keys and the cover. Let Chromium release
     -- its exclusive touch grab before KOReader shows the sleep screen.
     local function power(dev,ev)
+        if active==state and state.stopping and ev=="Resume" then
+            -- Cover was reopened during the shutdown handoff.
+            state.reopen=true
+            return
+        end
         if active==state and not dev.screen_saver_mode and (ev=="Power" or ev=="Suspend") then
+            state.reopen=false
             state.sleep=ev
             stop()
             return
@@ -325,9 +331,10 @@ function Browser:readOnKobo(dir,url,rotation)
         UIManager:close(cover)
         if Device.screen:getRotationMode()~=rotation then Device.screen:setRotationMode(rotation) end
         UIManager:setDirty("all","full")
+        if not state.sleep then os.remove(dir .. "/profile/current-reading.html") end
         if state.sleep then
             self.resume_article={url=last or url}
-            original(Device,state.sleep)
+            if state.reopen then self:onResume() else original(Device,state.sleep) end
         elseif status and status~=0 then
             UIManager:show(InfoMessage:new{text=_("Chromium exited unexpectedly. See /tmp/kobrowser.log.")})
         end
@@ -360,7 +367,7 @@ function Browser:onResume()
     if not pending then return end
     local function reopen()
         if self.resume_article~=pending or self.running or active then return end
-        if Device.screen_saver_mode then
+        if Device.screen_saver_mode or Device.is_cover_closed then
             UIManager:scheduleIn(1,reopen)
             return
         end

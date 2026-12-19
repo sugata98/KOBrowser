@@ -1,3 +1,5 @@
+> The following notes describe upstream 0.1.0. See [Kobo reader mode](READER.md) for the new KOReader launcher, orientation and sleep behaviour.
+
 # Devices, settings and troubleshooting
 
 ## Tested devices
