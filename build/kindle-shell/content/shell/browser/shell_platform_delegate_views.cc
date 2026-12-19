@@ -15,6 +15,9 @@
 // page that opened them, and Back on their first page closes them.
 
 #include <stddef.h>
+#include <stdlib.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -136,6 +139,19 @@ class TabObserver : public WebContentsObserver {
   void DidFinishNavigation(NavigationHandle* handle) override {
     if (handle->IsInPrimaryMainFrame() && handle->HasCommitted() &&
         !handle->IsSameDocument() && !handle->IsErrorPage()) {
+      // Only a private tmpfs file for this launch. Never accept a browser
+      // command line from an article, or record internal pages.
+      const auto& url = handle->GetURL();
+      if (const char* target = getenv("KO_LAST_PAGE");
+          target && (url.SchemeIsFile() || url.SchemeIs("https")) &&
+          !url.has_username() && !url.has_password() && url.spec().size() < 8192) {
+        const int fd = open(target, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd >= 0) {
+          const auto written = write(fd, url.spec().data(), url.spec().size());
+          (void)written;
+          close(fd);
+        }
+      }
       KindleBrowserData::Get()->HandleNavigation(web_contents(),
                                                  handle->GetURL());
     }
@@ -489,6 +505,31 @@ enum MenuCommand {
   kCmdHistory,
   kCmdAbout,
   kCmdLegal,
+  kCmdRead,
+  kCmdClean,
+};
+
+// Observe the root before the web view so even a page consuming all taps
+// cannot trap a reader. Only the top-left corner restores the toolbar.
+class ReaderCorner : public ui::EventHandler {
+ public:
+  explicit ReaderCorner(views::View* bar) : bar_(bar) {
+    aura::Env::GetInstance()->AddPreTargetHandler(this);
+  }
+  ~ReaderCorner() override {
+    aura::Env::GetInstance()->RemovePreTargetHandler(this);
+  }
+  void OnEvent(ui::Event* event) override {
+    if (bar_->GetVisible() || (event->type() != ui::EventType::kTouchPressed &&
+        event->type() != ui::EventType::kMousePressed)) return;
+    const auto p = event->AsLocatedEvent()->root_location();
+    if (p.x() >= 0 && p.y() >= 0 && p.x() < 46 && p.y() < 46) {
+      bar_->SetVisible(true);
+      event->StopPropagation();
+    }
+  }
+ private:
+  raw_ptr<views::View> bar_;
 };
 
 // Maintain the UI controls and web view for content shell
@@ -614,6 +655,9 @@ class ShellView : public views::BoxLayoutView,
         {kCmdAbout, u"About this browser", true, true},
         {kCmdLegal, u"Legal"},
     };
+    if (getenv("KO_READER_FIFO"))
+      items.insert(items.begin(), PopupMenu::Item{kCmdClean, u"Clear ghosting"});
+    items.insert(items.begin(), PopupMenu::Item{kCmdRead, u"Full screen"});
     menu_ = std::make_unique<PopupMenu>(
         GetWidget(), menu_button_->GetBoundsInScreen(), items,
         base::BindRepeating(&ShellView::ExecuteCommand,
@@ -630,6 +674,22 @@ class ShellView : public views::BoxLayoutView,
     const GURL current = contents->GetLastCommittedURL();
     auto show = [&](Page page) { shell_->LoadURL(data->ShowPage(page, current)); };
     switch (id) {
+      case kCmdRead:
+        contents->Focus();
+        toolbar_view_->SetVisible(false);
+        break;
+      case kCmdClean: {
+        const char* pipe = getenv("KO_READER_FIFO");
+        if (pipe) {
+          int fd = open(pipe, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+          if (fd >= 0) {
+            const auto sent = write(fd, "c", 1);
+            (void)sent;
+            close(fd);
+          }
+        }
+        break;
+      }
       case kCmdSettings:
         show(Page::kSettings);
         break;
@@ -703,6 +763,8 @@ class ShellView : public views::BoxLayoutView,
         Icon::kExit, u"Exit", base::BindRepeating(&ShellView::Exit)));
 
     toolbar_view_ = AddChildView(std::move(toolbar));
+    corner_ = std::make_unique<ReaderCorner>(toolbar_view_);
+    if (getenv("KO_FULLSCREEN") && !IsPopup()) toolbar_view_->SetVisible(false);
 
     contents_view_ = AddChildView(std::make_unique<views::View>());
     contents_view_->SetUseDefaultFillLayout(true);
@@ -738,6 +800,7 @@ class ShellView : public views::BoxLayoutView,
   std::unique_ptr<Shell> shell_;
 
   raw_ptr<views::View> toolbar_view_ = nullptr;
+  std::unique_ptr<ReaderCorner> corner_;
   raw_ptr<IconButton> back_button_ = nullptr;
   raw_ptr<IconButton> forward_button_ = nullptr;
   raw_ptr<IconButton> reload_button_ = nullptr;

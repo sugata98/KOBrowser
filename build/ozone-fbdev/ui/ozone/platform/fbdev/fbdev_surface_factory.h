@@ -37,6 +37,8 @@ class FbdevSurfaceFactory : public HeadlessSurfaceFactory {
 // Visible size of the framebuffer ($FBDEV_DEVICE, default /dev/fb0), or an
 // empty size if it can't be opened.
 gfx::Size GetFramebufferSize();
+void ReaderClean(bool cycle);
+void ReaderTouch(float& x, float& y);
 
 // Copies |src_rect| of |src| (32-bit Skia pixels) to the screen at |dst|.
 void FramebufferPaint(const SkPixmap& src,

@@ -17,6 +17,12 @@
 #include "ui/ozone/platform/fbdev/ozone_platform_fbdev.h"
 
 #include <dirent.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <cmath>
+#include "ui/events/keycodes/dom/dom_code.h"
+#include "ui/events/keycodes/dom/dom_key.h"
+#include "ui/ozone/platform/fbdev/reader_geometry.h"
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -127,7 +133,8 @@ gfx::PointF MapTouch(const Event& event, gfx::PointF p) {
     }
   }
   float x = p.x(), y = p.y();
-  const gfx::Size screen = GetFramebufferSize();
+  gfx::Size screen = GetFramebufferSize();
+  if (EnvFlag("KO_TURN")) screen = gfx::Size(screen.height(), screen.width());
   // FBDEV_TOUCH_SWAP_XY=1/0 decides; unset: swap when the touch panel's
   // orientation (raw range) differs from the screen's, e.g. a landscape
   // panel under a portrait framebuffer (Kobo).
@@ -153,6 +160,7 @@ gfx::PointF MapTouch(const Event& event, gfx::PointF p) {
   if (EnvFlag("FBDEV_TOUCH_MIRROR_Y")) {
     y = screen.height() - 1 - y;
   }
+  ReaderTouch(x, y);
   return gfx::PointF(x, y);
 }
 
@@ -167,6 +175,7 @@ class FbdevWindow : public HeadlessWindow, public PlatformEventDispatcher {
       : HeadlessWindow(delegate, manager, bounds), top_level_(top_level) {
     SetWindowOrigin(widget(), bounds.origin());
     Windows().push_back(this);
+    if (top_level_) StartReader();
     PlatformEventSource::GetInstance()->AddPlatformEventDispatcher(this);
     if (top_level_) {
       FbdevBar::Get()->Draw(TopLevelCount() > 1);
@@ -236,6 +245,74 @@ class FbdevWindow : public HeadlessWindow, public PlatformEventDispatcher {
     }
   }
 
+  static int64_t ClockMs() {
+    return (base::TimeTicks::Now() - base::TimeTicks()).InMilliseconds();
+  }
+
+  static void StartReader() {
+    static bool started = false;
+    const char* path = getenv("KO_READER_FIFO");
+    if (!path || started) return;
+    int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return;
+    started = true;
+    SchedulePoll(fd);
+  }
+  static void SchedulePoll(int fd) {
+    base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
+        FROM_HERE, base::BindOnce(&FbdevWindow::Poll, fd), base::Milliseconds(100));
+  }
+  static void Poll(int fd) {
+    char c;
+    bool manual = false;
+    for (int i = 0; i < 8 && read(fd, &c, 1) == 1; ++i) {
+      if (c == 'q') { CloseAll(); return; }
+      if (c == 'c') manual = true;
+      if (c == 'w') { touching_ = false; manual = true; }
+      if (c != 'n' && c != 'p') continue;
+      const bool next = c == 'n';
+      for (auto type : {EventType::kKeyPressed, EventType::kKeyReleased}) {
+        KeyEvent e(type, next ? VKEY_NEXT : VKEY_PRIOR,
+                   next ? DomCode::PAGE_DOWN : DomCode::PAGE_UP, EF_NONE,
+                   next ? DomKey::PAGE_DOWN : DomKey::PAGE_UP, EventTimeForNow());
+        SendKey(&e);
+      }
+      NoteScroll(GetFramebufferSize().height());
+    }
+    if (cleanup_.take(ClockMs(), touching_, manual))
+      ReaderClean(EnvFlag("KO_CYCLE"));
+    SchedulePoll(fd);
+  }
+
+  static void NoteScroll(int pixels) {
+    static int gap = std::clamp(atoi(getenv("KO_GAP") ? getenv("KO_GAP") : "6"),0,60);
+    const int height = GetFramebufferSize().height();
+    cleanup_.motion(pixels, gap == 12 ? height * 2 : height / (gap == 3 ? 5 : 3),
+                    gap * 1000, ClockMs());
+  }
+  static void ReaderGesture(EventType type, gfx::PointF point) {
+    if (!getenv("KO_READER_FIFO")) return;
+    if (type == EventType::kTouchPressed) {
+      touching_ = true;
+      start_ = point;
+      const char* heartbeat = getenv("KO_ACTIVITY");
+      if (heartbeat) {
+        int fd = open(heartbeat, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd >= 0) close(fd);
+      }
+    } else if (type == EventType::kTouchReleased || type == EventType::kTouchCancelled) {
+      if (touching_ && type == EventType::kTouchReleased) {
+        int delta = static_cast<int>(std::max(std::abs(point.y()-start_.y()),
+                                              std::abs(point.x()-start_.x())));
+        if (delta >= 24) NoteScroll(delta);
+      }
+      touching_ = false;
+    }
+  }
+  inline static kobo::Cleanup cleanup_;
+  inline static bool touching_ = false;
+  inline static gfx::PointF start_;
+
   // PlatformWindow:
   void SetBoundsInPixels(const gfx::Rect& bounds) override {
     // Pages always fill the work area, whatever size the browser asks for
@@ -267,6 +344,7 @@ class FbdevWindow : public HeadlessWindow, public PlatformEventDispatcher {
       gfx::PointF screen = located->location_f();
       if (event->IsTouchEvent()) {
         screen = MapTouch(*event, screen);
+        ReaderGesture(event->type(), screen);
       }
       static const bool debug = EnvFlag("FBDEV_DEBUG_INPUT");
       if (debug) {

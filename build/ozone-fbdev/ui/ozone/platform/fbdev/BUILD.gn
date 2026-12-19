@@ -18,6 +18,7 @@ source_set("fbdev") {
     "fbdev_keyboard.h",
     "fbdev_surface_factory.cc",
     "fbdev_surface_factory.h",
+    "reader_geometry.h",
     "ozone_platform_fbdev.cc",
     "ozone_platform_fbdev.h",
   ]

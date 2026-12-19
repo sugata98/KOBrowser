@@ -4,6 +4,8 @@
 
 #include "ui/ozone/platform/fbdev/fbdev_surface_factory.h"
 
+#include "ui/ozone/platform/fbdev/reader_geometry.h"
+#include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <linux/fb.h>
@@ -57,8 +59,14 @@ class Framebuffer {
   }
 
   bool ok() const { return mem_ != nullptr; }
+  kobo::Panel panel() const {
+    static const int turn = std::clamp(atoi(getenv("KO_TURN") ? getenv("KO_TURN") : "0"), -1, 1);
+    return {static_cast<int>(var_.xres), static_cast<int>(var_.yres), turn};
+  }
   gfx::Size size() const {
-    return ok() ? gfx::Size(var_.xres, var_.yres) : gfx::Size();
+    if (!ok()) return {};
+    const auto p = panel();
+    return p.turn ? gfx::Size(p.height, p.width) : gfx::Size(p.width, p.height);
   }
 
   // Copies |rect| of |src| (32-bit Skia pixels) to the screen with its
@@ -76,6 +84,8 @@ class Framebuffer {
                      on_screen.height());
     const int dx = on_screen.x() - rect.x();
     const int dy = on_screen.y() - rect.y();
+    base::AutoLock guard(pixels_);
+    const auto panel_info = panel();
     const bool bgra = src.colorType() == kBGRA_8888_SkColorType;
     const int bpp = var_.bits_per_pixel;
     uint8_t* base = mem_ + var_.yoffset * fix_.line_length +
@@ -83,16 +93,19 @@ class Framebuffer {
     for (int y = rect.y(); y < rect.bottom(); ++y) {
       const uint8_t* s =
           static_cast<const uint8_t*>(src.addr(rect.x(), y));
-      uint8_t* d =
-          base + (y + dy) * fix_.line_length + (rect.x() + dx) * bpp / 8;
+      const auto start = panel_info.physical({rect.x()+dx, y+dy, 1, 1});
+      uint8_t* row = base + start.y * fix_.line_length + start.x * (bpp / 8);
+      const int step = panel_info.turn ?
+          panel_info.turn * static_cast<int>(fix_.line_length) : bpp / 8;
       for (int x = 0; x < rect.width(); ++x, s += 4) {
+        uint8_t* d = row + x * step;
         const uint32_t r = bgra ? s[2] : s[0];
         const uint32_t g = s[1];
         const uint32_t b = bgra ? s[0] : s[2];
         if (bpp == 8) {
-          d[x] = static_cast<uint8_t>((r * 77 + g * 151 + b * 28) >> 8);
+          *d = static_cast<uint8_t>((r * 77 + g * 151 + b * 28) >> 8);
         } else if (bpp == 16) {
-          reinterpret_cast<uint16_t*>(d)[x] = static_cast<uint16_t>(
+          reinterpret_cast<uint16_t*>(d) = static_cast<uint16_t>(
               ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
         } else if (bpp == 32) {
           uint32_t v = (r << var_.red.offset) | (g << var_.green.offset) |
@@ -100,7 +113,7 @@ class Framebuffer {
           if (var_.transp.length) {
             v |= 0xffu << var_.transp.offset;
           }
-          reinterpret_cast<uint32_t*>(d)[x] = v;
+          reinterpret_cast<uint32_t*>(d) = v;
         }
       }
     }
@@ -110,9 +123,13 @@ class Framebuffer {
   // with the $FBDEV_REFRESH command, requests arriving while a refresh runs
   // are merged into the next one.
   void Refresh(const gfx::Rect& rect, RefreshMode mode) {
+    gfx::Rect logical = rect;
+    logical.Intersect(gfx::Rect(size()));
+    if (logical.IsEmpty()) return;
+    const auto b = panel().physical({logical.x(),logical.y(),logical.width(),logical.height()});
+    const gfx::Rect physical(b.x,b.y,b.w,b.h);
     if (eink_refresh_) {
-      gfx::Rect r = rect;
-      r.Intersect(gfx::Rect(size()));
+      gfx::Rect r = physical;
       if (r.IsEmpty()) {
         return;
       }
@@ -136,7 +153,7 @@ class Framebuffer {
     scoped_refptr<base::SequencedTaskRunner> runner;
     {
       base::AutoLock lock(lock_);
-      pending_.Union(rect);
+      pending_.Union(physical);
       // Created lazily: the first Get() can run before the thread pool exists.
       if (!refresh_runner_) {
         refresh_runner_ = base::ThreadPool::CreateSequencedTaskRunner(
@@ -235,7 +252,57 @@ class Framebuffer {
     return mode;
   }
 
+  // Serialize panel operations. Hold pixel writers only while the temporary
+  // solids are visible. No webpage or site state is reloaded.
+ public:
+  void Clean(bool cycle) {
+    if (!ok() || !eink_refresh_) return;
+    if (!cleaner_) {
+      cleaner_ = base::ThreadPool::CreateSequencedTaskRunner({base::MayBlock()});
+    }
+    cleaner_->PostTask(FROM_HERE, base::BindOnce(&Framebuffer::CleanNow,
+                                                 base::Unretained(this), cycle));
+  }
+ private:
+  void CleanNow(bool cycle) {
+    base::AutoLock ink(eink_lock_);
+    base::AutoLock pixels(pixels_);
+    const auto p = panel();
+    const int bytes = var_.bits_per_pixel / 8;
+    const size_t row = static_cast<size_t>(p.width) * bytes;
+    const size_t offset = static_cast<size_t>(var_.yoffset) * fix_.line_length +
+                          static_cast<size_t>(var_.xoffset) * bytes;
+    if (p.height <= 0 || !row || row > fix_.line_length ||
+        offset + (p.height-1) * static_cast<size_t>(fix_.line_length) + row > fix_.smem_len)
+      return;
+    auto refresh = [&](int mode) {
+      eink_refresh_(0, 0, p.width, p.height, mode);
+      if (!eink_wait_ || eink_wait_() < 0)
+        base::PlatformThread::Sleep(base::Milliseconds(250));
+    };
+    if (cycle && eink_wait_) {
+      eink_wait_();
+      std::vector<uint8_t> saved(row * p.height);
+      for (int pass = 0; pass < 3; ++pass) {
+        for (int y = 0; y < p.height; ++y) {
+          auto* line = mem_ + offset + y * fix_.line_length;
+          auto* copy = saved.data() + y * row;
+          if (pass == 0) memcpy(copy, line, row);
+          if (pass == 2) {
+            memcpy(line, copy, row);
+          } else {
+            memset(line, pass ? 255 : 0, row);
+            if (!pass && bytes == 4 && var_.transp.length == 8 && var_.transp.offset == 24)
+              for (size_t x = 3; x < row; x += 4) line[x] = 255;
+          }
+        }
+        if (pass < 2) refresh(2);
+      }
+    }
+    refresh(3);
+  }
   void PageRefreshLoop() {
+    static const int fps = std::clamp(atoi(getenv("KO_FPS") ? getenv("KO_FPS") : "0"), 0, 30);
     for (;;) {
       gfx::Rect r;
       {
@@ -247,6 +314,14 @@ class Framebuffer {
           return;
         }
       }
+      if (fps && !last_page_.is_null()) {
+        const auto delay = last_page_ + base::Milliseconds(1000 / fps) - base::TimeTicks::Now();
+        if (delay.is_positive()) base::PlatformThread::Sleep(delay);
+        base::AutoLock merge(lock_);
+        r.Union(page_rect_);
+        page_rect_ = gfx::Rect();
+      }
+      last_page_ = base::TimeTicks::Now();
       {
         base::AutoLock lock(eink_lock_);
         eink_refresh_(r.y(), r.x(), r.width(), r.height(), PageWaveform());
@@ -316,7 +391,7 @@ class Framebuffer {
       r = pending_;
       pending_ = gfx::Rect();
     }
-    r.Intersect(gfx::Rect(size()));
+    r.Intersect(gfx::Rect(panel().width, panel().height));
     if (r.IsEmpty()) {
       return;
     }
@@ -330,6 +405,9 @@ class Framebuffer {
     }
   }
 
+  base::Lock pixels_;
+  base::TimeTicks last_page_;
+  scoped_refptr<base::SequencedTaskRunner> cleaner_;
   int fd_ = -1;
   uint8_t* mem_ = nullptr;
   fb_var_screeninfo var_{};
@@ -440,6 +518,8 @@ std::unique_ptr<SurfaceOzoneCanvas> FbdevSurfaceFactory::CreateCanvasForWidget(
   return std::make_unique<FbdevCanvas>(widget);
 }
 
+void ReaderClean(bool cycle) { Framebuffer::Get()->Clean(cycle); }
+void ReaderTouch(float& x, float& y) { Framebuffer::Get()->panel().touch(x, y); }
 gfx::Size GetFramebufferSize() {
   return Framebuffer::Get()->size();
 }
