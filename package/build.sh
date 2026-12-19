@@ -64,6 +64,7 @@ def runtime_files(z, base, device):
         add_tree(z, os.path.join(stage, d), f"{base}/{d}")
     add_file(z, os.path.join(repo, f"build/eink/out/libeink-{device}.so"), f"{base}/lib/libeink-{device}.so")
     add_file(z, os.path.join(pkg, "kobrowser/run.sh"), f"{base}/run.sh")
+    add_file(z, os.path.join(pkg, "kobrowser/progress.js"), f"{base}/progress.js")
     add_file(z, os.path.join(pkg, "README.txt"), f"{base}/README.txt")
     add_file(z, os.path.join(repo, "VERSION"), f"{base}/VERSION")
     licenses(z, base)

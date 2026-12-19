@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0-reader.1] - Kobo reading preview
+
+* Fullscreen reading and launch-time landscape with rotated touch and damage.
+* KOReader page keys, suspend handoff, wake relaunch and optional hosted library.
+* Local HTML shelf, reading position, display pacing and input-driven ink cleanup.
+* Disable the remote debugging listener.
+
 ## [0.1.0] - 2026-12-01
 
 First release. Chromium 158.0.8127.88 for jailbroken Kindles and Kobos.

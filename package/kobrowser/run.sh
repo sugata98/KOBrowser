@@ -136,14 +136,17 @@ run_browser() {
     fi
     SCALE=${KOBROWSER_SCALE:-2}
 
-    log "starting on $DEVICE: $url"
+    log "starting on $DEVICE"
+    if [ -n "${KO_READER_FIFO:-}" ]; then
+        umask 077
+        mkfifo "$KO_READER_FIFO" || return 1
+    fi
     # KOBROWSER_PRELOAD: a debugging library loaded first (ld.so --preload).
     "$DIR/lib/ld-linux-armhf.so.3" --library-path "$DIR/lib" ${KOBROWSER_PRELOAD:+--preload "$KOBROWSER_PRELOAD"} "$DIR/bin/content_shell" \
         --browser-subprocess-path="$DIR/bin/content_shell.sh" \
         --no-zygote --no-sandbox --ozone-platform=fbdev \
         --user-data-dir="$PROFILE" --disk-cache-dir="$TMP/kobrowser-cache" --disk-cache-size=33554432 \
         --disable-dev-shm-usage \
-        --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 \
         --js-flags=--jitless \
         --disable-gpu --in-process-gpu --disable-gpu-compositing --disable-software-rasterizer \
         --enable-low-end-device-mode --disable-site-isolation-trials --renderer-process-limit=1 \
@@ -153,6 +156,25 @@ run_browser() {
         --enable-logging=stderr ${KOBROWSER_FLAGS:-} "$url" >> "$LOG" 2>&1 < /dev/null &
     bpid=$!
     echo $bpid > "$PIDFILE"
+    if [ -n "${KO_SESSION:-}" ]; then
+        echo "$bpid" > "$KO_SESSION/pid"
+        # Only this subshell owns the browser child. Avoid signalling stale
+        # PIDs after the browser exits or the browser slot is reused.
+        (
+            while kill -0 "$bpid" 2>/dev/null; do
+                if [ -e "$KO_SESSION/terminate" ] || ! kill -0 "$KO_OWNER" 2>/dev/null; then
+                    kill -TERM "$bpid" 2>/dev/null
+                    sleep 1
+                    if [ -e "$KO_SESSION/pid" ] && [ "$(cat "$KO_SESSION/pid")" = "$bpid" ]; then
+                        kill -KILL "$bpid" 2>/dev/null
+                    fi
+                    exit
+                fi
+                sleep 1
+            done
+        ) &
+        keeper=$!
+    fi
 
     # Freeze the caller (KOReader) while the browser owns the screen.
     if [ -n "${KO_PID:-}" ]; then
@@ -162,10 +184,14 @@ run_browser() {
 
     wait $bpid
     rc=$?
+    if [ -n "${KO_SESSION:-}" ]; then
+        rm -f "$KO_SESSION/pid" "$KO_READER_FIFO"
+        kill "$keeper" 2>/dev/null || :
+    fi
     log "browser exited ($rc)"
     rm -f "$PIDFILE"
     [ -n "${KO_PID:-}" ] && kill -CONT "$KO_PID" 2>/dev/null
-    return 0
+    return "$rc"
 }
 
 case "${1:-}" in
